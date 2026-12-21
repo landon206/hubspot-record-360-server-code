@@ -1,7 +1,7 @@
 # HERD Leasing – HubSpot ↔ Record360 Middleware
 ## Handover Guide
 
-_Last updated: 2026-12-14_
+_Last updated: 2026-12-21_
 
 This guide explains what this project does, how each piece of logic works, and how to set it up and look after it. It is written for someone with little coding experience: every flow is described step by step in plain language, and the file / line to look at is given in case you need to change something.
 
@@ -44,9 +44,11 @@ This guide explains what this project does, how each piece of logic works, and h
   - [10. Flow 5 – Reefer hours changed → update hours in Record360](#10-flow-5--reefer-hours-changed--update-hours-in-record360)
     - [Steps](#steps-4)
     - [Logs you'll see](#logs-youll-see-3)
-  - [11. Flow 6 – Record360 inspection webhook (logging only)](#11-flow-6--record360-inspection-webhook-logging-only)
+  - [11. Flow 6 – Record360 inspection completed → update HubSpot trailer](#11-flow-6--record360-inspection-completed--update-hubspot-trailer)
+    - [Steps](#steps-5)
+    - [Field mapping (Record360 → HubSpot trailer)](#field-mapping-record360--hubspot-trailer)
     - [Logs you'll see](#logs-youll-see-4)
-    - [Planned next step (not built yet)](#planned-next-step-not-built-yet)
+    - [Important](#important-2)
   - [12. How the server logs in to Record360 (the two kinds of login)](#12-how-the-server-logs-in-to-record360-the-two-kinds-of-login)
     - [How the token works](#how-the-token-works)
   - [13. HubSpot property reference](#13-hubspot-property-reference)
@@ -82,7 +84,9 @@ In plain words:
 2. HubSpot sends a short message (a **webhook**) to this server saying "trailer X changed property Y".
 3. The server decides what to do based on **which property** changed, reads the extra details it needs from HubSpot, and then calls Record360 (and sometimes writes back to HubSpot).
 
-**Live server address:** `https://hubspot-record360-backend.onrender.com`
+It also works the other way round: when a driver finishes an inspection in Record360, Record360 sends a webhook to this server, and the server writes the inspection details onto the matching HubSpot trailer (Flow 6).
+
+**Live server address:** `https://hubspot-record360-server.onrender.com`
 
 ---
 
@@ -116,14 +120,14 @@ hubspot-record360-backend/
     ├── server.js                – starts the server, connects the web addresses to the code
     ├── routes/
     │   ├── trailers.js          – ALL the HubSpot trailer logic (flows 1–5). The main file.
-    │   ├── inspection.js        – Record360 inspection webhook (flow 6, logging only)
+    │   ├── inspection.js        – Record360 inspection webhook (flow 6): updates the HubSpot trailer
     │   └── test.js              – /test address, used to check the server is alive
     └── services/
-        ├── hubspot.js           – small helpers that call the HubSpot API (read / update records)
+        ├── hubspot.js           – small helpers that call the HubSpot API (read / search / update records)
         └── record360.js         – small helpers that call the Record360 API (units, one-time users, login)
 ```
 
-Rule of thumb: **"what happens and when"** is in `src/routes/trailers.js`; **"how to talk to HubSpot / Record360"** is in `src/services/`.
+Rule of thumb: **"what happens and when"** is in `src/routes/trailers.js` (HubSpot → Record360) and `src/routes/inspection.js` (Record360 → HubSpot); **"how to talk to HubSpot / Record360"** is in `src/services/`.
 
 ### Web addresses the server answers
 
@@ -153,7 +157,7 @@ If any of these are missing, the log will say e.g. `HUBSPOT_ACCESS_TOKEN is not 
 
 ### 4.2 Values written directly in the code (not secret)
 
-All in `src/routes/trailers.js` near the top:
+In `src/routes/trailers.js` near the top:
 
 | Name | Value | Meaning |
 |---|---|---|
@@ -163,12 +167,19 @@ All in `src/routes/trailers.js` near the top:
 | `QUARTERLY_TRIGGER_DELAY_MS` | `60_000` (1 minute) | Wait between clearing and re-setting the quarterly trigger (flow 4). |
 | `JOB_GAP_MS` | `10` (milliseconds) | Small pause between queued jobs. |
 
+In `src/routes/inspection.js` near the top:
+
+| Name | Value | Meaning |
+|---|---|---|
+| `TRAILER_OBJECT_TYPE_ID` | `2-63928455` | HubSpot Trailer object searched in Flow 6. |
+| `INSPECTION_DATE_TIMEZONE` | `UTC` | Time zone used to work out the calendar day for `inspection_creation_time` (Flow 6). Can be changed to e.g. `America/Chicago`. |
+
 ### 4.3 HubSpot app – webhook subscriptions
 
 In the HubSpot developer app, the webhook **target URL** is:
 
 ```
-https://hubspot-record360-backend.onrender.com/webhooks/trailers
+https://hubspot-record360-server.onrender.com/webhooks/trailers
 ```
 
 Subscriptions needed on the **Trailer** object (`2-63928455`):
@@ -193,14 +204,14 @@ Flow 4 restarts a HubSpot workflow by changing `quarterly_inspection_trigger_wor
 Record360 support must be asked to send inspection webhooks to:
 
 ```
-https://hubspot-record360-backend.onrender.com/inspection
+https://hubspot-record360-server.onrender.com/inspection
 ```
 
 ### 4.6 Running the server
 
 - On Render: start command `npm start` (runs `node src/server.js`).
 - On your own computer: `npm install` once, then `npm run dev` (restarts automatically when files change).
-- Check it is alive: open `https://hubspot-record360-backend.onrender.com/test` in a browser.
+- Check it is alive: open `https://hubspot-record360-server.onrender.com/test` in a browser.
 
 ---
 
@@ -317,7 +328,7 @@ Record360 create unit response (201): { … }
 ## 7. Flow 2 – Contact associated with a trailer → SMS inspection link
 
 **Trigger:** the trailer's `associated_contacts` count changes to **1 or more** (someone links a contact to the trailer). A value of `0` is ignored.
-**Result:** every contact linked to the trailer gets a Record360 **one-time user**, and Record360 texts them the inspection link for that trailer.
+**Result:** every contact linked to the trailer gets a Record360 **one-time user**, Record360 texts them the inspection link for that trailer, and the trailer's `record_360_sms_date` records when it was sent.
 **Code:** `handleAssociatedContactsChange` in `src/routes/trailers.js`. (Flows 3 and 4 reuse this same code.)
 
 ### Steps
@@ -351,6 +362,10 @@ Record360 create unit response (201): { … }
       This property is **only a log** of the last time a link was sent. It does not stop future sends.
    6. If Record360 says it failed → logged; the contact is **not** marked as sent.
    7. If anything goes wrong with one contact, the others are still processed.
+4. **Record the send on the trailer.** After all contacts are done, if **at least one** SMS was sent, write on the HubSpot **trailer**:
+   `record_360_sms_date = "sent at - 2026-12-18T09:42:45.596Z"` (time is UTC).
+   - Written **once** per run, however many contacts were texted.
+   - If no SMS went out (no contacts, no phone/email, Record360 failed), it is **not** changed.
 
 ### Important behaviour
 
@@ -369,7 +384,9 @@ Fetched contact 501 record: { … }
 Creating Record360 one-time user: { … }
 Record360 one-time user response (201): { "user": { … }, "url": "https://launch.record360.com/…" }
 Contact 501 sms_send_via_api set to "Yes - sent at …"
+Trailer 67664145686 record_360_sms_date set to "sent at - …" (1 contact(s) sent)
 ```
+If nothing was sent: `No SMS sent for trailer 67664145686; record_360_sms_date not changed`.
 
 ---
 
@@ -475,24 +492,95 @@ Record360 unit 946TEST hours_decimal updated successfully to 420.5
 
 ---
 
-## 11. Flow 6 – Record360 inspection webhook (logging only)
+## 11. Flow 6 – Record360 inspection completed → update HubSpot trailer
 
-**Trigger:** Record360 sends an inspection webhook to `POST /inspection`.
-**Result (currently):** the server only **logs** what it received and answers "OK". Nothing is written to HubSpot yet.
-**Code:** `src/routes/inspection.js`.
+**Trigger:** a driver finishes an inspection in Record360, and Record360 sends an `inspection.created` webhook to `POST /inspection`.
+**Result:** the matching HubSpot trailer is updated with the inspection details (damage, inspector, location, department, inspection type, date).
+**Code:** `src/routes/inspection.js` (`handleInspectionCreated`).
+
+A Record360 webhook looks like this (shortened):
+
+```json
+{
+  "id": "1001",
+  "type": "inspection.created",
+  "data": {
+    "id": "430",
+    "unit": { "reference_number": "5366" },
+    "damage_present": false,
+    "user": { "username": "richzaldivar1@gmail.com|herd leasing|herd leasing" },
+    "location": { "name": "Herd Leasing - Drivers" },
+    "department": { "name": "Leasing" },
+    "workflow": { "name": "Quarterly Inspection" },
+    "created_at": "2026-09-25T18:14:30.273Z"
+  }
+}
+```
+
+### Steps
+
+1. **Answer Record360 immediately** with "OK" and log the full webhook body.
+2. **Check the type.** If `type` is not `inspection.created` → ignored (logged as `Ignoring Record360 event …`).
+3. **Get the trailer number** from `data.unit.reference_number`. If it is missing → stop.
+4. **Find the trailer in HubSpot** using the HubSpot **search** API: trailers where `trailer_number` **equals** the reference number.
+   - **Not found** → log `No trailer found in HubSpot with trailer_number … ; hence not updating` and stop.
+   - **More than one found** → log a warning listing them and update the first one.
+5. **Work out the inspector's name** from `data.user.username`:
+   1. Record360 sends it as `email|company|company`. Only the email (the part before the first `|`) is used.
+   2. Search HubSpot **contacts** for that email.
+   3. If a contact is found and has a name → use `First Last` (e.g. `Richard Zaldivar`).
+   4. Otherwise (no contact, no name, or the search failed) → use the email.
+6. **Update the trailer** in HubSpot with the mapping below, and log HubSpot's answer.
+
+### Field mapping (Record360 → HubSpot trailer)
+
+| Record360 webhook field | HubSpot trailer property | Notes |
+|---|---|---|
+| `data.unit.reference_number` | *(used to find the trailer by `trailer_number`)* | Not written |
+| `data.damage_present` | `damage_present` | Sent as `true` / `false` |
+| `data.user.username` | `inspection_u` | Contact's name if found, otherwise the email (see step 5) |
+| `data.location.name` | `current_location_city_st` | |
+| `data.department.name` | `department__inspection` | |
+| `data.workflow.name` | `inspection_type` | e.g. `Quarterly Inspection` |
+| `data.created_at` | `inspection_creation_time` | Date only, e.g. `2026-09-25` (see below) |
+
+- A field that is **missing** from the webhook is simply **not sent**, so it never wipes an existing HubSpot value.
+- **Why date only?** `inspection_creation_time` is a date-only property in HubSpot, which rejects any value that has a time in it (error: `… not midnight!`). The server therefore sends just the calendar day, worked out in the time zone set by `INSPECTION_DATE_TIMEZONE` (currently `UTC`).
+
+Example of what is sent to HubSpot:
+
+```json
+{
+  "damage_present": "false",
+  "inspection_u": "Richard Zaldivar",
+  "current_location_city_st": "Herd Leasing - Drivers",
+  "department__inspection": "Leasing",
+  "inspection_type": "Quarterly Inspection",
+  "inspection_creation_time": "2026-09-25"
+}
+```
 
 ### Logs you'll see
 
 ```
 --- Record360 inspection webhook received ---
-Time: …
-Content-Type: application/json
 Body: { … }
+Inspection 430 created for unit reference_number 5366
+Searching HubSpot trailers for trailer_number = 5366
+HubSpot trailer search returned 1 result(s)
+Found HubSpot trailer 56690729837 for trailer_number 5366
+Searching HubSpot contacts for email richzaldivar1@gmail.com
+Contact 901 found for richzaldivar1@gmail.com: Richard Zaldivar
+Updating HubSpot trailer 56690729837: { … }
+HubSpot trailer 56690729837 updated: { … }
 ```
 
-### Planned next step (not built yet)
+### Important
 
-From the original project brief: when a driver finishes an inspection, read the full inspection from Record360, find the HubSpot trailer by `unit.reference_number` = `trailer_number`, and update inspection date, type, damage, dashboard link, inspector, the PDF report, and the next inspection due date.
+- **Time zone:** with `UTC`, an inspection done late in the evening US time is already the next day in UTC, so the date may be one day ahead. Set `INSPECTION_DATE_TIMEZONE` to HERD's time zone (e.g. `America/Chicago`) to use the local day.
+- **Property types:** if any value does not fit its HubSpot property type (e.g. a workflow name that is not an option of the `inspection_type` dropdown), HubSpot rejects the **whole** update and the error is logged as `Failed to process Record360 inspection …`.
+- **Search delay:** a trailer created in HubSpot only a few seconds earlier may not be found by search yet.
+- The webhook body is used directly; the inspection is not re-read from Record360.
 
 ---
 
@@ -540,6 +628,13 @@ Record360 has two separate APIs, and each one uses a different login:
 | `send_to_webhook` | checkbox | webhook trigger; **cleared** by server | Flow 4 |
 | `quarterly_inspection_trigger_workflow` | single-line text | **cleared then set** by server | Flow 4 – restarts the quarterly workflow |
 | `reefer_hours` | number | webhook trigger + read | Flow 5 |
+| `record_360_sms_date` | single-line text | **written** | Flows 2/3/4 – `sent at - <time>` whenever an SMS goes out |
+| `damage_present` | checkbox (true/false) | **written** | Flow 6 |
+| `inspection_u` | single-line text | **written** | Flow 6 – inspector's name (or email) |
+| `current_location_city_st` | single-line text | **written** | Flow 6 – Record360 location name |
+| `department__inspection` | single-line text | **written** | Flow 6 – Record360 department name |
+| `inspection_type` | text / dropdown | **written** | Flow 6 – Record360 workflow name |
+| `inspection_creation_time` | date (date only) | **written** | Flow 6 – inspection date |
 
 ### Contact
 
@@ -548,7 +643,7 @@ Record360 has two separate APIs, and each one uses a different login:
 | `email` | read | One-time user email |
 | `phone` | read | One-time user SMS number (first choice) |
 | `mobilephone` | read | SMS number if `phone` is empty |
-| `firstname`, `lastname` | read | Logged only (not sent to Record360) |
+| `firstname`, `lastname` | read | Flows 2/3/4: logged only. Flow 6: used as the inspector's name in `inspection_u` |
 | `sms_send_via_api` | **written** (single-line text) | Log: `Yes - sent at <time>` after each successful send |
 
 ---
@@ -563,7 +658,10 @@ On Render: open the service → **Logs**. Every step prints a line. Useful searc
 | `response (` | Every answer from Record360, with its status code |
 | `Failed` | Errors |
 | `skipping` | A step stopped because data was missing (no trailer number, no phone/email, etc.) |
-| `sms_send_via_api set` | SMS sends that succeeded |
+| `sms_send_via_api set` | SMS sends that succeeded (per contact) |
+| `record_360_sms_date set` | SMS sends recorded on the trailer |
+| `Record360 inspection webhook received` | Inspections coming in from Record360 (Flow 6) |
+| `No trailer found in HubSpot` | Inspection whose trailer number doesn't match any HubSpot trailer |
 
 ### Status codes
 
@@ -595,6 +693,11 @@ On Render: open the service → **Logs**. Every step prints a line. Useful searc
 | SMS not received but response was 201 | SMS is a paid feature / phone format | Check HERD's Record360 plan; check the phone number |
 | Quarterly workflow didn't re-enroll | Workflow trigger/re-enrollment settings | Trigger must be "contains YES" or "is known", re-enrollment ON |
 | `send_to_webhook` still ticked / quarterly property empty | Server restarted during a wait | Re-tick, or set the value by hand (see Flow 4) |
+| `Failed to set record_360_sms_date` | Property missing or not a text property | `record_360_sms_date` must exist on the trailer as single-line text |
+| `No trailer found in HubSpot with trailer_number …` (Flow 6) | Record360 unit number ≠ HubSpot `trailer_number` | Make the two numbers match exactly (spaces and capitals count) |
+| `… not midnight!` / `INVALID_DATE` | A date-only HubSpot property received a time | Already handled for `inspection_creation_time`; check any other date property being written |
+| `Property values were not valid` (Flow 6) | A value doesn't fit the property type (e.g. dropdown option missing) | Read which property is named in the error; add the option or change the type |
+| Inspector shows an email instead of a name | No HubSpot contact with that email, or the contact has no name | Create / fix the contact in HubSpot |
 
 ---
 
@@ -605,7 +708,8 @@ On Render: open the service → **Logs**. Every step prints a line. Useful searc
 3. **Waits and the queue live in memory.** A restart during a wait loses that job (see Flow 4). Running more than one copy of the server would break the "one job at a time" guarantee.
 4. **Duplicate units.** If HubSpot re-sends a "trailer created" webhook, Record360 will refuse the second unit (already exists). Harmless, but it shows as an error. Record360's "upsert" endpoint could be used instead.
 5. **Re-texting.** Flows 2/3/4 text **every** associated contact each time they run.
-6. **Times are UTC** in `sms_send_via_api` and `quarterly_inspection_trigger_workflow`.
+6. **Times are UTC** in `sms_send_via_api`, `record_360_sms_date` and `quarterly_inspection_trigger_workflow`. `inspection_creation_time` uses the UTC day unless `INSPECTION_DATE_TIMEZONE` is changed.
+7. **Flow 6 uses the webhook body as-is.** It doesn't re-read the inspection from Record360, and doesn't attach the PDF report or set a next-inspection due date yet.
 
 ---
 
@@ -623,6 +727,8 @@ On Render: open the service → **Logs**. Every step prints a line. Useful searc
 | Read an extra contact property | `src/services/hubspot.js` | add it to `CONTACT_PROPERTIES` |
 | Change what is sent to Record360 for a new unit | `src/routes/trailers.js` | `mapTrailerToUnit` |
 | Temporarily stop SMS sending | `src/routes/trailers.js` | comment out (`//`) the `createOneTimeUser` call in `handleAssociatedContactsChange` |
+| Change which Record360 field goes to which trailer property (Flow 6) | `src/routes/inspection.js` | `mapInspectionToTrailer` |
+| Use HERD's local day for the inspection date | `src/routes/inspection.js` | `INSPECTION_DATE_TIMEZONE` (e.g. `'America/Chicago'`) |
 | React to a new trailer property | `src/routes/trailers.js` | add an `else if (event.propertyName === '…')` branch in the webhook handler, and subscribe to that property in the HubSpot app |
 
 ---
