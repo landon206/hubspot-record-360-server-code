@@ -88,6 +88,42 @@ export async function updateCustomObjectRecord(objectTypeId, objectId, propertie
   return body;
 }
 
+// Create a note and attach it to a record (e.g. a Trailer).
+// bodyHtml is the note text (HubSpot notes accept simple HTML); timestamp is when it shows in the timeline.
+export async function createNoteOnRecord(objectTypeId, objectId, bodyHtml, timestamp = new Date().toISOString()) {
+  const token = process.env.HUBSPOT_ACCESS_TOKEN;
+  if (!token) throw new Error('HUBSPOT_ACCESS_TOKEN is not set');
+  const headers = { Authorization: `Bearer ${token}`, Accept: 'application/json', 'Content-Type': 'application/json' };
+
+  // 1. Create the note
+  const res = await fetch(`${HUBSPOT_BASE_URL}/crm/v3/objects/notes`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ properties: { hs_note_body: bodyHtml, hs_timestamp: timestamp } }),
+  });
+  const note = await res.json().catch(() => null);
+  if (!res.ok) {
+    const err = new Error(`HubSpot create note failed: ${res.status} ${JSON.stringify(note)}`);
+    err.status = res.status;
+    throw err;
+  }
+
+  // 2. Attach it to the record with HubSpot's default note association (no association type ID needed)
+  const assocRes = await fetch(
+    `${HUBSPOT_BASE_URL}/crm/v4/objects/notes/${note.id}/associations/default/${objectTypeId}/${objectId}`,
+    { method: 'PUT', headers }
+  );
+  const assocBody = await assocRes.json().catch(() => null);
+  if (!assocRes.ok) {
+    const err = new Error(
+      `HubSpot note ${note.id} created but associating it with ${objectTypeId}/${objectId} failed: ${assocRes.status} ${JSON.stringify(assocBody)}`
+    );
+    err.status = assocRes.status;
+    throw err;
+  }
+  return note;
+}
+
 // POST search: find custom object records where trailer_number equals the given value
 export async function searchTrailerByNumber(objectTypeId, trailerNumber, properties = ['trailer_number']) {
   const token = process.env.HUBSPOT_ACCESS_TOKEN;

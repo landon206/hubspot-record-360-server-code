@@ -1,5 +1,10 @@
 import { Router } from 'express';
-import { searchTrailerByNumber, updateCustomObjectRecord, searchContactByEmail } from '../services/hubspot.js';
+import {
+  searchTrailerByNumber,
+  updateCustomObjectRecord,
+  searchContactByEmail,
+  createNoteOnRecord,
+} from '../services/hubspot.js';
 
 const router = Router();
 
@@ -39,6 +44,32 @@ function mapInspectionToTrailer(inspection) {
     out[key] = typeof value === 'boolean' ? String(value) : value;
   }
   return out;
+}
+
+const escapeHtml = (v) =>
+  String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+// Note text for the trailer timeline: a summary of what was written to the trailer.
+// Lines whose value is missing are left out.
+function buildInspectionNote(inspection, trailerNumber, properties) {
+  const damage =
+    properties.damage_present === undefined ? undefined : properties.damage_present === 'true' ? 'Yes' : 'No';
+  const lines = [
+    ['Trailer number', trailerNumber],
+    ['Record360 inspection ID', inspection.id],
+    ['Inspection type', inspection.workflow?.name],
+    ['Inspection date', properties.inspection_creation_time],
+    ['Inspected at', inspection.created_at],
+    ['Inspector', properties.inspection_u],
+    ['Damage present', damage],
+    ['Location', properties.current_location_city_st],
+    ['Department', properties.department__inspection],
+  ].filter(([, value]) => value !== undefined && value !== null && String(value).trim() !== '');
+
+  return [
+    '<p><strong>Record360 inspection completed</strong></p>',
+    ...lines.map(([label, value]) => `<p><strong>${escapeHtml(label)}:</strong> ${escapeHtml(value)}</p>`),
+  ].join('');
 }
 
 // R360 username looks like "richzaldivar1@gmail.com|herd leasing|herd leasing".
@@ -103,6 +134,18 @@ async function handleInspectionCreated(event) {
   console.log(`Updating HubSpot trailer ${trailerId}:`, JSON.stringify(properties, null, 2));
   const updated = await updateCustomObjectRecord(TRAILER_OBJECT_TYPE_ID, trailerId, properties);
   console.log(`HubSpot trailer ${trailerId} updated:`, JSON.stringify(updated.properties, null, 2));
+
+  // 3. Add a note to the trailer summarising the inspection (only after the update succeeded)
+  try {
+    const noteBody = buildInspectionNote(inspection, trailerNumber, properties);
+    const createdAt = new Date(inspection.created_at);
+    const noteTime = Number.isNaN(createdAt.getTime()) ? new Date().toISOString() : createdAt.toISOString();
+    console.log(`Creating note on HubSpot trailer ${trailerId}:`, noteBody);
+    const note = await createNoteOnRecord(TRAILER_OBJECT_TYPE_ID, trailerId, noteBody, noteTime);
+    console.log(`Note ${note.id} added to HubSpot trailer ${trailerId}`);
+  } catch (err) {
+    console.error(`Failed to add inspection note to trailer ${trailerId}:`, err.message);
+  }
 }
 
 // POST /inspection - Record360 inspection webhook
